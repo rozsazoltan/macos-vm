@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>macos-vm</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">macos-vm</div>
+      <div class="section-label">Virtual machines</div>
+      <div id="vms" class="vm-list"></div>
+      <button id="new-vm" class="ghost wide">+ New VM</button>
+      <div class="sidebar-foot">
+        <span class="dot" id="engine-dot"></span>
+        <span id="engine-label">QEMU over WHPX</span>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="titles">
+          <h1 id="title">Select a VM</h1>
+          <p id="subtitle">A small manager for macOS guests on Windows.</p>
+        </div>
+        <div class="actions">
+          <button id="start" class="primary" disabled>Start</button>
+          <button id="stop" class="ghost" disabled>Stop</button>
+        </div>
+      </header>
+
+      <section class="content">
+        <div class="card" id="details">
+          <h2>VM</h2>
+          <dl>
+            <dt>Status</dt><dd id="d-status">—</dd>
+            <dt>CPU</dt><dd id="d-cpu">—</dd>
+            <dt>Memory</dt><dd id="d-memory">—</dd>
+            <dt>Resolution</dt><dd id="d-resolution">—</dd>
+            <dt>SSH</dt><dd id="d-ssh">—</dd>
+            <dt>Folder</dt><dd id="d-dir" class="mono ellipsis">—</dd>
+          </dl>
+        </div>
+
+        <div class="card">
+          <h2>Run tests in the guest</h2>
+          <label class="field">Project folder
+            <input id="project" type="text" placeholder="D:\work\my-project" spellcheck="false">
+          </label>
+          <label class="field">Command
+            <input id="command" type="text" value="npm test" spellcheck="false">
+          </label>
+          <button id="run-test" class="primary" disabled>Inject and run</button>
+          <pre id="test-output" class="output">No run yet.</pre>
+        </div>
+
+        <div class="card wide">
+          <div class="card-head">
+            <h2>Console</h2>
+            <button id="refresh-log" class="ghost small">Refresh</button>
+          </div>
+          <pre id="log" class="output tall">No VM selected.</pre>
+        </div>
+      </section>
+    </main>
+  </div>
+  <div id="toast" class="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
