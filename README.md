@@ -15,7 +15,8 @@ not implement Guest Tools (clipboard, file paste, shared folders).
 
 ## Requirements
 
-- Windows 10/11 x64 with WHPX and a Vulkan 1.3 driver.
+- Windows 10/11 x64 with WHPX, a Vulkan 1.3 driver, and the WebView2 Runtime
+  (installed by default on Windows 11 and current Windows 10).
 - An existing Weims runtime (QEMU with `reims-graphics-pci`, firmware, drivers,
   OpenCore image, driver ROM). The Runtime section of the original project
   builds it.
@@ -66,16 +67,20 @@ Forward more ports by adding them to `hostfwd` in `vm.json`:
 Then `http://127.0.0.1:3000` on the host reaches port 3000 in the guest while
 the VM runs.
 
-## Dashboard
+## App
 
 ```powershell
-macos-vm ui --dir D:\VMs
+cargo run
+# or, with a folder of VM profiles
+cargo run -- ui --dir D:\VMs
 ```
 
-Starts a local dashboard on `127.0.0.1:8321`, opens the browser, and lists every
-`<vm>\vm.json` under the folder. It can start and stop a VM, show the QEMU log,
-and run a project test. The layout follows the OpenCode Desktop style used by
-Autark: dark, compact, mono labels.
+`macos-vm` without a subcommand opens the desktop app. It is a native window
+(WebView2) with the same UI: it lists every `<vm>\vm.json` under the folder,
+can start and stop a VM, show the QEMU log, and run a project test. The layout
+follows the OpenCode Desktop style used by Autark: dark, compact, mono labels.
+The window talks to an internal server bound to `127.0.0.1` on an OS-chosen
+port; no browser tab is opened.
 
 ## Profile fields
 
@@ -107,8 +112,8 @@ Autark: dark, compact, mono labels.
 - QMP listens on a random `127.0.0.1` port. QEMU user networking lets the guest
   reach host loopback through `10.0.2.2`, so treat the guest as able to talk to
   QMP. Run only guests you trust.
-- The dashboard binds to `127.0.0.1` only and accepts config paths inside
-  `--dir`.
+- The app server binds to `127.0.0.1` only and accepts config paths inside
+  the chosen folder.
 - SSH host keys are stored per VM folder (`known_hosts`); the first connection
   is accepted automatically.
 

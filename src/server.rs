@@ -7,7 +7,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 use tiny_http::{Header, Method, Request, Response, Server};
 
@@ -15,20 +14,25 @@ const INDEX: &str = include_str!("../ui/index.html");
 const STYLE: &str = include_str!("../ui/style.css");
 const APP: &str = include_str!("../ui/app.js");
 
-pub fn serve(root: PathBuf, port: u16, open: bool) -> Result<()> {
+/// Bind the dashboard to loopback and serve it on a worker thread.
+/// Returns the URL and the worker handle. Port 0 lets the OS choose.
+pub fn spawn(root: PathBuf, port: u16) -> Result<(String, std::thread::JoinHandle<()>)> {
     let root = config::clean_path(root.canonicalize().unwrap_or(root));
     fs::create_dir_all(&root)?;
     let server = Server::http(("127.0.0.1", port))
         .map_err(|error| anyhow::anyhow!("cannot listen on 127.0.0.1:{port}: {error}"))?;
+    let port = server
+        .server_addr()
+        .to_ip()
+        .map(|address| address.port())
+        .unwrap_or(port);
     let url = format!("http://127.0.0.1:{port}");
-    println!("macos-vm UI: {url}");
-    if open {
-        open_browser(&url);
-    }
-    for request in server.incoming_requests() {
-        handle(request, &root);
-    }
-    Ok(())
+    let worker = std::thread::spawn(move || {
+        for request in server.incoming_requests() {
+            handle(request, &root);
+        }
+    });
+    Ok((url, worker))
 }
 
 fn handle(mut request: Request, root: &Path) {
@@ -180,28 +184,6 @@ fn tail(path: &Path, lines: usize) -> String {
     };
     let all: Vec<&str> = text.lines().collect();
     all[all.len().saturating_sub(lines)..].join("\n")
-}
-
-fn open_browser(url: &str) {
-    #[cfg(windows)]
-    let mut command = {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", "", url]);
-        command
-    };
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut command = Command::new("open");
-        command.arg(url);
-        command
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = {
-        let mut command = Command::new("xdg-open");
-        command.arg(url);
-        command
-    };
-    let _ = command.stdout(std::process::Stdio::null()).status();
 }
 
 #[derive(Deserialize)]

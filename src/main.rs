@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+mod app;
 mod config;
 mod qemu;
 mod qmp;
@@ -20,7 +21,7 @@ use std::time::Duration;
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -92,14 +93,12 @@ enum Command {
         #[arg(long, default_value_t = 900)]
         timeout: u64,
     },
-    /// Serve the local dashboard
+    /// Open the desktop app
     Ui {
         #[arg(long, default_value = ".")]
         dir: PathBuf,
-        #[arg(long, default_value_t = 8321)]
+        #[arg(long, default_value_t = 0)]
         port: u16,
-        #[arg(long)]
-        no_open: bool,
     },
 }
 
@@ -112,7 +111,11 @@ fn main() {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
-    match cli.command {
+    let command = cli.command.unwrap_or(Command::Ui {
+        dir: PathBuf::from("."),
+        port: 0,
+    });
+    match command {
         Command::Init {
             dir,
             name,
@@ -284,13 +287,15 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
-        Command::Ui { dir, port, no_open } => {
+        Command::Ui { dir, port } => {
             let dir = if dir.is_absolute() {
                 dir
             } else {
                 std::env::current_dir()?.join(dir)
             };
-            server::serve(dir, port, !no_open)
+            let (url, _server) = server::spawn(dir, port)?;
+            println!("macos-vm app: {url}");
+            app::run(&url)
         }
     }
 }
