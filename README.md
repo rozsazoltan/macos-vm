@@ -17,12 +17,14 @@ not implement Guest Tools (clipboard, file paste, shared folders).
 
 - Windows 10/11 x64 with WHPX, a Vulkan 1.3 driver, and the WebView2 Runtime
   (installed by default on Windows 11 and current Windows 10).
-- An existing Weims runtime (QEMU with `reims-graphics-pci`, firmware, drivers,
-  OpenCore image, driver ROM). The Runtime section of the original project
-  builds it.
+- An existing Weims runtime (QEMU with `reims-graphics-pci`, `reims-util`,
+  firmware, drivers, OpenCore image, driver ROM). The Runtime section of the
+  original project builds it; the app detects one under `%LOCALAPPDATA%\Weims`.
 - A macOS guest with **Remote Login** enabled and an SSH key installed for the
   profile user. Project injection and test commands use the host `ssh` and
   `scp` clients.
+- For a marketplace install: network access to Apple's recovery servers and
+  enough free disk for the recovery image and the selected qcow2 size.
 
 ## Build
 
@@ -71,16 +73,30 @@ the VM runs.
 
 ```powershell
 cargo run
-# or, with a folder of VM profiles
-cargo run -- ui --dir D:\VMs
+# or, with a workspace folder for the app's own settings
+cargo run -- ui --dir D:\macos-vm
 ```
 
 `macos-vm` without a subcommand opens the desktop app. It is a native window
-(WebView2) with the same UI: it lists every `<vm>\vm.json` under the folder,
-can start and stop a VM, show the QEMU log, and run a project test. The layout
-follows the OpenCode Desktop style used by Autark: dark, compact, mono labels.
-The window talks to an internal server bound to `127.0.0.1` on an OS-chosen
-port; no browser tab is opened.
+(WebView2) in the dark, compact OpenCode Desktop style used by Autark.
+
+- The first run asks for the VM root and finds an existing Weims runtime under
+  `%LOCALAPPDATA%\Weims`, the current directory, or the executable directory.
+- Each installed VM lives in its own folder under the VM root. One macOS
+  version can be installed any number of times under different VM names.
+- The **Marketplace** lists the online installers supported by `reims-util`.
+  Install downloads Apple's recovery image, builds OpenCore and firmware,
+  creates a qcow2 system disk, and writes a normal `vm.json` profile.
+- A tab holds one VM. Opening a stopped VM from the home list or the `+`
+  chooser starts it in its own guest window. Closing the tab leaves QEMU
+  running; use **Stop** to shut the guest down.
+- **Settings** has global options (VM root, runtime, wordmark animation) and a
+  VM tab for the selected machine (CPU, memory, resolution, SSH port, guest
+  shell, audio, port forwards). The VM root can be changed later; existing VMs
+  keep their current location.
+
+The window talks to an internal server bound to `127.0.0.1`; no browser tab is
+opened. The server uses an OS-chosen port unless `--port` is given.
 
 ## Profile fields
 
@@ -100,12 +116,17 @@ port; no browser tab is opened.
 
 ## Limits
 
-- Requires an existing runtime; it does not rebuild QEMU or reims-vgpu.
+- Requires an existing runtime; it does not rebuild QEMU or reims-vgpu and does
+  not download the runtime itself.
+- Marketplace versions other than Tahoe use the same `reims-util` path but have
+  not been booted end to end here.
 - Guest Tools (clipboard, file paste, shared folders) are not reimplemented.
 - Project injection needs Remote Login and key auth in the guest.
   `guest_shell` is `posix` by default; set `"guest_shell": "cmd"` for a Windows
   guest. The `cmd` path is unit-tested but has not been run against a Windows
   guest.
+- An install cannot be cancelled from the UI; a failed preparation leaves its
+  staging folder and `PREPARATION-INCOMPLETE.txt` for inspection.
 
 ## Security notes
 
@@ -120,6 +141,13 @@ port; no browser tab is opened.
 ## Verification
 
 `cargo test` covers profile validation, launch argument construction, path
-quoting and MAC generation. The launch path has not been run against a real
-macOS image in this development environment, so the first boot still needs a
-machine with the full Weims runtime and a prepared disk.
+quoting, MAC generation, settings, install validation and version parsing.
+`cargo clippy --all-targets -- -D warnings` and `cargo build --release` are
+clean. The UI was checked in WebView2 for onboarding, marketplace, settings,
+tabs and error states.
+
+The guest boot and a real marketplace install have not been run in this
+development environment, so the first launch still needs a machine with the
+full Weims runtime and a prepared disk. The original C# manager was used to
+start and install a VM on this host; this Rust port reuses the same runtime
+files and command shapes.

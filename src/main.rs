@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 mod app;
 mod config;
+mod install;
 mod qemu;
 mod qmp;
 mod runner;
 mod server;
+mod settings;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
