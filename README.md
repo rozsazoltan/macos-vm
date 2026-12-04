@@ -49,18 +49,18 @@ macos-vm init --dir D:\VMs\Tahoe --name "macOS Tahoe" `
   --rom D:\VMs\Tahoe\reims.rom `
   --ssh-user macos --ssh-key C:\Users\me\.ssh\id_ed25519
 
-macos-vm doctor --config D:\VMs\Tahoe\vm.json
-macos-vm start  --config D:\VMs\Tahoe\vm.json
-macos-vm status --config D:\VMs\Tahoe\vm.json
-macos-vm stop   --config D:\VMs\Tahoe\vm.json          # asked macOS to shut down
-macos-vm stop   --config D:\VMs\Tahoe\vm.json --force  # quit QEMU now
+macos-vm doctor --config D:\VMs\Tahoe\state\config.json
+macos-vm start  --config D:\VMs\Tahoe\state\config.json
+macos-vm status --config D:\VMs\Tahoe\state\config.json
+macos-vm stop   --config D:\VMs\Tahoe\state\config.json          # asked macOS to shut down
+macos-vm stop   --config D:\VMs\Tahoe\state\config.json --force  # quit QEMU now
 
 # Inject .\my-project and run its tests in the guest.
-macos-vm test --config D:\VMs\Tahoe\vm.json `
+macos-vm test --config D:\VMs\Tahoe\state\config.json `
   --project .\my-project --command "npm test"
 ```
 
-Forward more ports by adding them to `hostfwd` in `vm.json`:
+Forward more ports by adding them to `hostfwd` in `state/config.json`:
 
 ```json
 "hostfwd": ["3000:3000", "5432:5432"]
@@ -82,14 +82,23 @@ cargo run -- ui --dir D:\macos-vm
 
 - The first run asks for the VM root and finds an existing Weims runtime under
   `%LOCALAPPDATA%\Weims`, the current directory, or the executable directory.
+  Saving the runtime copies it into `<VM root>/.runtime`; the source is preserved.
+  An existing destination is never overwritten.
 - Each installed VM lives in its own folder under the VM root. One macOS
   version can be installed any number of times under different VM names.
+  Existing `state/config.json` profiles are discovered automatically, with no
+  manual re-entry of their disk or firmware paths. Other folders directly under
+  the root appear as unconfigured VMs. Register
+  one by entering its missing profile fields and existing boot-file paths;
+  registration creates `state/config.json` without changing the disks or replacing a profile.
 - The **Marketplace** lists the online installers supported by `reims-util`.
   Install downloads Apple's recovery image, builds OpenCore and firmware,
-  creates a qcow2 system disk, and writes a normal `vm.json` profile.
+  creates a qcow2 system disk, and writes an original-format `state/config.json` profile.
 - A tab holds one VM. Opening a stopped VM from the home list or the `+`
   chooser starts it in its own guest window. Closing the tab leaves QEMU
   running; use **Stop** to shut the guest down.
+  Status and console output refresh automatically. The console follows new
+  output until you scroll up; **Jump to latest** resumes following.
 - **Settings** has global options (VM root, runtime, wordmark animation) and a
   VM tab for the selected machine (CPU, memory, resolution, SSH port, guest
   shell, audio, port forwards). The VM root can be changed later; existing VMs
@@ -100,19 +109,36 @@ opened. The server uses an OS-chosen port unless `--port` is given.
 
 ## Profile fields
 
+New profiles use the original Weims schema: `schema: 1`,
+`lane: "reims-graphics-pci"`, and the field names below. Unknown fields, including
+Guest Tools settings, survive configuration edits. Existing Rust `vm.json`
+profiles remain supported without automatic migration; when both formats exist,
+discovery prefers `state/config.json`.
+
 | Field | Meaning |
 | --- | --- |
+| `display_name` | VM name; falls back to the VM folder name. |
 | `cpus`, `memory_mib` | Guest CPU count and RAM (4096-262144 MiB, multiples of 1024). |
 | `resolution` | Initial guest mode, width 800-4096, height 600-2160. |
 | `mac` | MAC address of the virtio NIC. `init` generates one. |
 | `ssh_port` | Host port forwarded to guest port 22. |
 | `ssh_user`, `ssh_key` | Login used by `test`; key auth with `BatchMode=yes`. |
 | `guest_shell` | `posix` (macOS, Linux) or `cmd` (Windows guest OpenSSH). |
-| `qemu`, `bios`, `runtime_bin` | Runtime binaries and firmware folder. |
-| `disk`, `opencore`, `firmware_code`, `firmware_vars`, `rom` | Boot files. |
-| `recovery`, `recovery_attached` | Optional recovery image. |
+| `active_disk`, `opencore`, `firmware_code`, `firmware_vars`, `rom` | Existing disk and boot-file paths. |
+| `recovery_image`, `recovery_attached` | Optional recovery image. |
 | `borderless`, `free_pointer`, `audio` | reims window and sound switches. |
 | `hostfwd` | Extra `HOST:GUEST` forwards, one per entry. |
+
+Engine paths are separate, in a compatible `engine.json` with `Qemu`,
+`RuntimeBin`, `Bios`, and `PowerShell` keys. The desktop app saves this file in
+its settings directory; CLI `init` saves it beside the VM folders. Unknown
+engine fields are retained. The app's selected runtime supplies paths for
+original-format profiles; legacy profiles retain their explicit runtime paths.
+
+Starts and configuration edits use the original `state/manager-launch.lock`.
+New launches publish compatible PID, executable, QMP name, and loopback TCP
+endpoint metadata in `state/runtime.json`. A live or uncertain runtime record
+blocks a second launch even when QMP is unavailable.
 
 ## Limits
 
@@ -121,6 +147,10 @@ opened. The server uses an OS-chosen port unless `--port` is given.
 - Marketplace versions other than Tahoe use the same `reims-util` path but have
   not been booted end to end here.
 - Guest Tools (clipboard, file paste, shared folders) are not reimplemented.
+- Configuration compatibility does not include control of a VM already started
+  by the original manager through its Unix QMP socket. Stop that VM in its owning
+  manager before starting or editing it here.
+- Creating profiles does not change the original manager's `library.json`.
 - Project injection needs Remote Login and key auth in the guest.
   `guest_shell` is `posix` by default; set `"guest_shell": "cmd"` for a Windows
   guest. The `cmd` path is unit-tested but has not been run against a Windows

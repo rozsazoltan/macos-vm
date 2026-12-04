@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,21 +27,59 @@ pub struct Launch {
 }
 
 pub fn run_path(config_path: &Path) -> PathBuf {
-    config_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("run.json")
+    crate::config::directory_for_path(config_path).join("state/runtime.json")
+}
+
+fn stored_run_path(config_path: &Path) -> PathBuf {
+    let shared = run_path(config_path);
+    if shared.exists() {
+        shared
+    } else {
+        config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("run.json")
+    }
 }
 
 pub fn read_run(config_path: &Path) -> Option<RunState> {
-    let text = fs::read_to_string(run_path(config_path)).ok()?;
+    let text = fs::read_to_string(stored_run_path(config_path)).ok()?;
     serde_json::from_str(&text).ok()
 }
 
-fn write_run(config_path: &Path, state: &RunState) -> Result<()> {
+fn write_run(config_path: &Path, state: &RunState, cfg: &Config) -> Result<()> {
     let path = run_path(config_path);
-    fs::write(&path, serde_json::to_string_pretty(state)?)
+    let mut record = serde_json::to_value(state)?;
+    record["executable"] = serde_json::to_value(&cfg.qemu)?;
+    record["qmp_name"] = serde_json::to_value(&cfg.name)?;
+    fs::write(&path, serde_json::to_string_pretty(&record)?)
         .with_context(|| format!("cannot write {}", path.display()))
+}
+
+fn connect_run(config_path: &Path, state: &RunState, timeout: Duration) -> Result<Qmp> {
+    if !crate::runtime_guard::process_alive(state.pid)? {
+        bail!("VM process has stopped");
+    }
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(stored_run_path(config_path))?)?;
+    let mut qmp = Qmp::connect(state.qmp_port, timeout)?;
+    if let Some(expected) = record["qmp_name"].as_str() {
+        let name = qmp.execute("query-name", None)?;
+        if name["name"].as_str() != Some(expected) {
+            bail!("QMP belongs to another VM; operations locked");
+        }
+    }
+    Ok(qmp)
+}
+
+fn discard_failed_launch(child: &mut Child, config_path: &Path) {
+    let stopped = match child.kill() {
+        Ok(()) => child.wait().is_ok(),
+        Err(_) => matches!(child.try_wait(), Ok(Some(_))),
+    };
+    if stopped {
+        let _ = fs::remove_file(run_path(config_path));
+    }
 }
 
 pub fn free_port() -> Result<u16> {
@@ -227,13 +265,14 @@ pub fn build_launch(cfg: &Config, qmp_port: u16, log: &Path) -> Result<Launch> {
 
 pub fn start(config_path: &Path, cfg: &Config) -> Result<RunState> {
     cfg.validate(true)?;
+    let dir = cfg.directory(config_path);
+    let _lock = crate::runtime_guard::lock(&dir)?;
+    crate::runtime_guard::require_stopped(&dir)?;
     if let Some(state) = read_run(config_path)
         && Qmp::connect(state.qmp_port, Duration::from_millis(300)).is_ok()
     {
         bail!("this VM is already running");
     }
-
-    let dir = cfg.directory(config_path);
     fs::create_dir_all(&dir)?;
     let qmp_port = free_port()?;
     let log = dir.join("serial.log");
@@ -266,9 +305,15 @@ pub fn start(config_path: &Path, cfg: &Config) -> Result<RunState> {
         command.creation_flags(0x0800_0000);
     }
 
-    let child = command
-        .spawn()
-        .with_context(|| format!("cannot start {}", cfg.qemu.display()))?;
+    // Both managers fail closed on an incomplete record if publication fails after spawn.
+    fs::write(run_path(config_path), r#"{"launch_pending":true}"#)?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = fs::remove_file(run_path(config_path));
+            return Err(error).with_context(|| format!("cannot start {}", cfg.qemu.display()));
+        }
+    };
     let started_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -280,11 +325,14 @@ pub fn start(config_path: &Path, cfg: &Config) -> Result<RunState> {
         pid: child.id(),
         started_at,
     };
-    write_run(config_path, &state)?;
+    if let Err(error) = write_run(config_path, &state, cfg) {
+        discard_failed_launch(&mut child, config_path);
+        return Err(error);
+    }
 
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        if let Ok(mut qmp) = Qmp::connect(qmp_port, Duration::from_millis(300)) {
+        if let Ok(mut qmp) = connect_run(config_path, &state, Duration::from_millis(300)) {
             let status = qmp.status().unwrap_or_else(|_| "unknown".into());
             if status == "running" || status == "prelaunch" {
                 return Ok(state);
@@ -292,7 +340,7 @@ pub fn start(config_path: &Path, cfg: &Config) -> Result<RunState> {
         }
         if Instant::now() > deadline {
             let tail = tail_file(&qemu_log, 20);
-            let _ = fs::remove_file(run_path(config_path));
+            discard_failed_launch(&mut child, config_path);
             bail!("QEMU did not answer on QMP. Last log lines:\n{tail}");
         }
         sleep(Duration::from_millis(200));
@@ -301,33 +349,31 @@ pub fn start(config_path: &Path, cfg: &Config) -> Result<RunState> {
 
 pub fn status(config_path: &Path) -> Option<(RunState, String)> {
     let state = read_run(config_path)?;
-    let mut qmp = Qmp::connect(state.qmp_port, Duration::from_millis(300)).ok()?;
+    let mut qmp = connect_run(config_path, &state, Duration::from_millis(300)).ok()?;
     let status = qmp.status().ok()?;
     Some((state, status))
 }
 
 pub fn stop(config_path: &Path, force: bool) -> Result<String> {
+    let _lock = crate::runtime_guard::lock(&crate::config::directory_for_path(config_path))?;
     let state = read_run(config_path)
         .with_context(|| format!("no run state in {}", run_path(config_path).display()))?;
-    let mut qmp = Qmp::connect(state.qmp_port, Duration::from_secs(2))?;
-    if force {
-        qmp.quit()?;
-    } else {
+    let mut qmp = connect_run(config_path, &state, Duration::from_secs(2))?;
+    if !force {
         qmp.powerdown()?;
+        return Ok("shutdown requested; the VM is still running".into());
     }
+    qmp.quit()?;
 
-    let deadline = Instant::now() + Duration::from_secs(if force { 10 } else { 120 });
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if Qmp::connect(state.qmp_port, Duration::from_millis(200)).is_err() {
-            let _ = fs::remove_file(run_path(config_path));
+        if !crate::runtime_guard::process_alive(state.pid)? {
+            let _ = fs::remove_file(stored_run_path(config_path));
             return Ok("stopped".into());
         }
         sleep(Duration::from_millis(500));
     }
-    if force {
-        bail!("QEMU did not stop");
-    }
-    Ok("shutdown requested; the VM is still running".into())
+    bail!("QEMU did not stop")
 }
 
 fn tail_file(path: &Path, lines: usize) -> String {

@@ -76,6 +76,11 @@ fn route(request: &mut Request, root: &Path, method: &Method, url: &str) -> Http
             settings::save(root, &body)?;
             Ok((200, "application/json", state(root).to_string()))
         }
+        (&Method::Post, "/api/register") => {
+            let body: RegisterBody = read_body(request)?;
+            register(root, body)?;
+            Ok((200, "application/json", state(root).to_string()))
+        }
         (&Method::Get, "/api/install") => Ok((
             200,
             "application/json",
@@ -94,7 +99,8 @@ fn route(request: &mut Request, root: &Path, method: &Method, url: &str) -> Http
         (&Method::Post, "/api/start") => {
             let body: ConfigBody = read_body(request)?;
             let path = resolve_config(root, &body.config)?;
-            let (cfg, path) = Config::load(&path)?;
+            let (mut cfg, path) = Config::load(&path)?;
+            settings::apply_engine(&mut cfg, root)?;
             qemu::start(&path, &cfg)?;
             Ok((200, "application/json", json!({ "ok": true }).to_string()))
         }
@@ -111,7 +117,7 @@ fn route(request: &mut Request, root: &Path, method: &Method, url: &str) -> Http
         (&Method::Post, "/api/log") => {
             let body: ConfigBody = read_body(request)?;
             let path = resolve_config(root, &body.config)?;
-            let dir = path.parent().unwrap_or(root);
+            let dir = config::directory_for_path(&path);
             let mut text = tail(&dir.join("qemu.log"), 160);
             text.push_str(&tail(&dir.join("serial.log"), 60));
             Ok((200, "application/json", json!({ "log": text }).to_string()))
@@ -119,16 +125,17 @@ fn route(request: &mut Request, root: &Path, method: &Method, url: &str) -> Http
         (&Method::Post, "/api/test") => {
             let body: TestBody = read_body(request)?;
             let path = resolve_config(root, &body.config)?;
-            let (cfg, path) = Config::load(&path)?;
+            let (mut cfg, path) = Config::load(&path)?;
+            settings::apply_engine(&mut cfg, root)?;
             let state = match qemu::status(&path) {
                 Some((state, _)) => state,
                 None => qemu::start(&path, &cfg)?,
             };
-            let dir = path.parent().unwrap_or(root);
+            let dir = config::directory_for_path(&path);
             let outcome = runner::run_test(
                 &cfg,
                 &state,
-                dir,
+                &dir,
                 Path::new(&body.project),
                 &body.command,
                 Duration::from_secs(body.timeout.unwrap_or(900)),
@@ -144,7 +151,11 @@ fn route(request: &mut Request, root: &Path, method: &Method, url: &str) -> Http
         (&Method::Post, "/api/config") => {
             let body: UpdateBody = read_body(request)?;
             let path = resolve_config(root, &body.config)?;
-            let (mut cfg, path) = Config::load(&path)?;
+            let directory = config::directory_for_path(&path);
+            let _lock = crate::runtime_guard::lock(&directory)?;
+            crate::runtime_guard::require_stopped(&directory)?;
+            let (mut cfg, path, original) = Config::load_preserving(&path)?;
+            settings::apply_engine(&mut cfg, root)?;
             if let Some(value) = body.cpus {
                 cfg.cpus = value;
             }
@@ -167,23 +178,58 @@ fn route(request: &mut Request, root: &Path, method: &Method, url: &str) -> Http
                 cfg.hostfwd = value;
             }
             cfg.validate(false)?;
-            cfg.save(&path)?;
+            cfg.save_preserving(&path, &original)?;
             Ok((200, "application/json", state(root).to_string()))
         }
         (&Method::Post, "/api/init") => {
             let body: InitBody = read_body(request)?;
+            if Path::new(&body.dir)
+                .components()
+                .any(|component| component == std::path::Component::ParentDir)
+            {
+                bail!("VM folder path must not contain parent-directory components");
+            }
             let base = vm_root(root)?;
             let dir = if Path::new(&body.dir).is_absolute() {
                 PathBuf::from(&body.dir)
             } else {
                 base.join(&body.dir)
             };
-            let cfg = config::template(&dir, &body.name);
-            let path = dir.join("vm.json");
-            if path.exists() {
+            let base = config::clean_path(base.canonicalize()?);
+            let mut ancestor = dir.as_path();
+            while !ancestor.exists() {
+                ancestor = ancestor.parent().context("invalid VM path")?;
+            }
+            if !config::clean_path(ancestor.canonicalize()?).starts_with(&base) {
+                bail!("new VM folder must be inside the VM folder");
+            }
+            fs::create_dir_all(&dir)?;
+            let dir = config::clean_path(dir.canonicalize()?);
+            if !dir.starts_with(&base) || dir == base {
+                bail!("new VM folder must be inside the VM folder");
+            }
+            let mut cfg = config::template(&dir, &body.name);
+            let defaults = (cfg.qemu.clone(), cfg.bios.clone(), cfg.runtime_bin.clone());
+            cfg.qemu = PathBuf::new();
+            cfg.bios = PathBuf::new();
+            cfg.runtime_bin = PathBuf::new();
+            settings::apply_engine(&mut cfg, root)?;
+            if cfg.qemu.as_os_str().is_empty() {
+                cfg.qemu = defaults.0;
+            }
+            if cfg.bios.as_os_str().is_empty() {
+                cfg.bios = defaults.1;
+            }
+            if cfg.runtime_bin.as_os_str().is_empty() {
+                cfg.runtime_bin = defaults.2;
+            }
+            let path = dir.join("state").join("config.json");
+            if config::profile_path(&dir).exists() {
                 bail!("{} already exists", path.display());
             }
-            cfg.save(&path)?;
+            cfg.validate(false)?;
+            cfg.save_new(&path)?;
+            settings::save_engine(root, &cfg.qemu, &cfg.runtime_bin, &cfg.bios)?;
             Ok((
                 200,
                 "application/json",
@@ -207,10 +253,67 @@ fn vm_profiles(root: &Path) -> Vec<Value> {
     if settings.vm_root.trim().is_empty() {
         return Vec::new();
     }
-    config::list_profiles(Path::new(settings.vm_root.trim()))
-        .iter()
-        .filter_map(|path| describe(path).ok())
-        .collect()
+    let Ok(base) = Path::new(settings.vm_root.trim()).canonicalize() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&base) else {
+        return Vec::new();
+    };
+    let mut vms = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name.contains(".preparing-") {
+            continue;
+        }
+        let Ok(directory) = entry.path().canonicalize() else {
+            continue;
+        };
+        if !directory.is_dir() || directory.parent() != Some(base.as_path()) {
+            continue;
+        }
+        let directory = config::clean_path(directory);
+        let path = config::profile_path(&directory);
+        if path.exists() {
+            if let Ok(vm) = describe(&path) {
+                vms.push(vm);
+            }
+        } else {
+            vms.push(json!({
+                "config": directory.join("state/config.json"), "directory": directory, "name": name,
+                "configured": false, "running": false, "status": "unconfigured",
+            }));
+        }
+    }
+    vms.sort_by_key(|vm| vm["name"].as_str().unwrap_or_default().to_lowercase());
+    vms
+}
+
+fn register(root: &Path, mut body: RegisterBody) -> Result<()> {
+    let base = vm_root(root)?.canonicalize()?;
+    let directory = Path::new(&body.directory).canonicalize()?;
+    if !directory.is_dir() || directory.parent() != Some(base.as_path()) {
+        bail!("select a direct child folder of the VM folder");
+    }
+    let name = directory.file_name().unwrap_or_default().to_string_lossy();
+    if name.starts_with('.') || name.contains(".preparing-") {
+        bail!("reserved VM folder");
+    }
+    if body.profile.mac.trim().is_empty() {
+        body.profile.mac = config::generate_mac();
+    }
+    body.profile.validate(true)?;
+    if config::profile_path(&directory).exists() {
+        bail!("cannot register VM; configuration already exists");
+    }
+    let path = directory.join("state").join("config.json");
+    body.profile.save_new(&path)?;
+    settings::save_engine(
+        root,
+        &body.profile.qemu,
+        &body.profile.runtime_bin,
+        &body.profile.bios,
+    )?;
+    Ok(())
 }
 
 fn state(root: &Path) -> Value {
@@ -228,12 +331,24 @@ fn state(root: &Path) -> Value {
 
 fn describe(path: &Path) -> Result<Value> {
     let (cfg, path) = Config::load(path)?;
-    let status = qemu::status(&path);
+    let alive = qemu::read_run(&path)
+        .is_some_and(|state| crate::runtime_guard::process_alive(state.pid).unwrap_or(true));
+    let qmp_status = qemu::status(&path).map(|(_, status)| status);
+    let status = if !alive {
+        "stopped".to_string()
+    } else {
+        match qmp_status.as_deref() {
+            Some("shutdown") => "stopping".into(),
+            Some(value) => value.into(),
+            None => "running".into(),
+        }
+    };
     Ok(json!({
         "config": path,
         "name": cfg.name,
-        "running": status.is_some(),
-        "status": status.as_ref().map(|(_, status)| status.clone()).unwrap_or_else(|| "stopped".into()),
+        "configured": true,
+        "running": alive,
+        "status": status,
         "ssh_port": cfg.ssh_port,
         "resolution": cfg.resolution,
         "cpus": cfg.cpus,
@@ -241,12 +356,12 @@ fn describe(path: &Path) -> Result<Value> {
         "guest_shell": cfg.guest_shell,
         "audio": cfg.audio,
         "hostfwd": cfg.hostfwd,
-        "directory": path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+        "directory": cfg.directory(&path).display().to_string(),
     }))
 }
 
 fn resolve_config(root: &Path, raw: &str) -> Result<PathBuf> {
-    let base = vm_root(root)?;
+    let base = config::clean_path(vm_root(root)?.canonicalize()?);
     let path = config::clean_path(
         Path::new(raw)
             .canonicalize()
@@ -275,6 +390,12 @@ fn tail(path: &Path, lines: usize) -> String {
 #[derive(Deserialize)]
 struct ConfigBody {
     config: String,
+}
+
+#[derive(Deserialize)]
+struct RegisterBody {
+    directory: String,
+    profile: Config,
 }
 
 #[derive(Deserialize)]

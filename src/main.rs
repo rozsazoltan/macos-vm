@@ -5,6 +5,7 @@ mod install;
 mod qemu;
 mod qmp;
 mod runner;
+mod runtime_guard;
 mod server;
 mod settings;
 
@@ -137,7 +138,29 @@ fn run() -> Result<()> {
         } => {
             std::fs::create_dir_all(&dir)?;
             let dir = config::clean_path(dir.canonicalize()?);
+            let path = dir.join("state").join("config.json");
+            if config::profile_path(&dir).exists() {
+                bail!("{} already exists", path.display());
+            }
+            let library = dir
+                .parent()
+                .context("VM folder must have a library parent")?;
             let mut cfg = config::template(&dir, &name);
+            let fallback = (cfg.qemu.clone(), cfg.bios.clone(), cfg.runtime_bin.clone());
+            cfg.qemu = PathBuf::new();
+            cfg.bios = PathBuf::new();
+            cfg.runtime_bin = PathBuf::new();
+            settings::apply_engine(&mut cfg, library)?;
+            settings::apply_engine(&mut cfg, &std::env::current_dir()?)?;
+            if cfg.qemu.as_os_str().is_empty() {
+                cfg.qemu = fallback.0;
+            }
+            if cfg.bios.as_os_str().is_empty() {
+                cfg.bios = fallback.1;
+            }
+            if cfg.runtime_bin.as_os_str().is_empty() {
+                cfg.runtime_bin = fallback.2;
+            }
             if let Some(value) = qemu {
                 cfg.qemu = absolute(value)?;
             }
@@ -178,17 +201,15 @@ fn run() -> Result<()> {
                 cfg.ssh_port = value;
             }
             cfg.validate(false)?;
-            let path = dir.join("vm.json");
-            if path.exists() {
-                bail!("{} already exists", path.display());
-            }
-            cfg.save(&path)?;
+            cfg.save_new(&path)?;
+            settings::save_engine(library, &cfg.qemu, &cfg.runtime_bin, &cfg.bios)?;
             println!("Profile: {}", path.display());
             println!("Next: macos-vm doctor --config {}", path.display());
             Ok(())
         }
         Command::Doctor { config } => {
-            let (cfg, _) = Config::load(&config)?;
+            let (mut cfg, path) = Config::load(&config)?;
+            apply_config_engine(&mut cfg, &path)?;
             cfg.validate(false)?;
             let mut missing = 0;
             for (label, path) in [
@@ -235,7 +256,8 @@ fn run() -> Result<()> {
             Ok(())
         }
         Command::Start { config } => {
-            let (cfg, path) = Config::load(&config)?;
+            let (mut cfg, path) = Config::load(&config)?;
+            apply_config_engine(&mut cfg, &path)?;
             let state = qemu::start(&path, &cfg)?;
             println!(
                 "Started. QMP 127.0.0.1:{}; SSH forwarded to 127.0.0.1:{}",
@@ -265,7 +287,8 @@ fn run() -> Result<()> {
             command,
             timeout,
         } => {
-            let (cfg, path) = Config::load(&config)?;
+            let (mut cfg, path) = Config::load(&config)?;
+            apply_config_engine(&mut cfg, &path)?;
             let state = match qemu::status(&path) {
                 Some((state, _)) => state,
                 None => {
@@ -277,7 +300,7 @@ fn run() -> Result<()> {
             let outcome = runner::run_test(
                 &cfg,
                 &state,
-                path.parent().unwrap_or(Path::new(".")),
+                &config::directory_for_path(&path),
                 &project,
                 &command,
                 Duration::from_secs(timeout),
@@ -300,6 +323,14 @@ fn run() -> Result<()> {
             app::run(&url)
         }
     }
+}
+
+fn apply_config_engine(cfg: &mut Config, path: &Path) -> Result<()> {
+    let library = config::directory_for_path(path)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    settings::apply_engine(cfg, &library)
 }
 
 fn absolute(path: PathBuf) -> Result<PathBuf> {

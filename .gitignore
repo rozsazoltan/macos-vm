@@ -5,4 +5,6 @@ target/
 /.planning/
 /settings.json
 /cache/
+/.runtime/
+/.runtime.preparing-*/
 
