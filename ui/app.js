@@ -20,6 +20,7 @@ const S = {
   livePollBusy: false,
   outputs: {},
   consoleFollow: {},
+  starting: {},
 };
 
 const esc = (value) =>
@@ -57,6 +58,7 @@ function activeVm() {
 
 function statusClass(vm) {
   if (!vm) return "stopped";
+  if (S.starting[vm.config]) return "busy";
   if (vm.status === "failed") return "failed";
   if (vm.status === "starting" || vm.status === "stopping") return "busy";
   if (vm.running) return "running";
@@ -199,8 +201,9 @@ function onboardingView() {
 
 function vmView(vm) {
   const cls = statusClass(vm);
-  const status = vm.status || (vm.running ? "running" : "stopped");
-  const stopping = status === "stopping" || status === "shutdown";
+  const starting = Boolean(S.starting[vm.config]);
+  const status = starting ? "starting" : vm.status || (vm.running ? "running" : "stopped");
+  const stopping = !starting && (status === "stopping" || status === "shutdown");
   const test = output(vm.config, "test");
   const log = output(vm.config, "console");
   return `<div class="page">
@@ -212,7 +215,7 @@ function vmView(vm) {
       </div>
       <div class="actions">
         <span class="status ${cls}" data-vm-status><i></i>${esc(status)}</span>
-        ${stopping ? `<button class="button" data-vm-action data-state="stopping" disabled>Stopping...</button>` : vm.running ? `<button class="button" data-action="stop-vm" data-vm-action data-state="stop" data-path="${esc(vm.config)}">Stop</button>` : `<button class="button primary" data-action="start-vm" data-vm-action data-state="start" data-path="${esc(vm.config)}">Start</button>`}
+        ${starting ? `<button class="button" data-vm-action data-state="starting" disabled>Starting...</button>` : stopping ? `<button class="button" data-vm-action data-state="stopping" disabled>Stopping...</button>` : vm.running ? `<button class="button" data-action="stop-vm" data-vm-action data-state="stop" data-path="${esc(vm.config)}">Stop</button>` : `<button class="button primary" data-action="start-vm" data-vm-action data-state="start" data-path="${esc(vm.config)}">Start</button>`}
         <button class="button" data-action="vm-settings" data-path="${esc(vm.config)}">Settings</button>
       </div>
     </header>
@@ -455,11 +458,18 @@ function openTab(path) {
 }
 
 async function startVm(path) {
+  if (S.starting[path]) return;
+  S.starting[path] = true;
+  syncVmAction(path);
   try {
     await api("/api/start", { config: path });
+    delete S.starting[path];
     await load();
   } catch (error) {
+    delete S.starting[path];
+    syncVmAction(path);
     toast(error.message, true);
+    refreshLiveState();
   }
 }
 
@@ -558,6 +568,32 @@ async function registerVm(directory) {
   }
 }
 
+function syncVmAction(path) {
+  if (S.active !== path || S.view !== "vm") return;
+  const vm = vmFor(path);
+  if (!vm) return;
+  const starting = Boolean(S.starting[path]);
+  const stopping = !starting && (vm.status === "stopping" || vm.status === "shutdown");
+  const label = starting ? "starting" : vm.status || (vm.running ? "running" : "stopped");
+  const cls = statusClass(vm);
+  const status = document.querySelector("[data-vm-status]");
+  if (status && (status.dataset.label !== label || status.dataset.cls !== cls)) {
+    status.className = `status ${cls}`;
+    status.innerHTML = `<i></i>${esc(label)}`;
+    status.dataset.label = label;
+    status.dataset.cls = cls;
+  }
+  const action = document.querySelector(".vm-head .actions [data-vm-action]");
+  const state = starting ? "starting" : stopping ? "stopping" : vm.running ? "stop" : "start";
+  if (action && action.dataset.state !== state) action.outerHTML = starting
+    ? `<button class="button" data-vm-action data-state="starting" disabled>Starting...</button>`
+    : stopping
+      ? `<button class="button" data-vm-action data-state="stopping" disabled>Stopping...</button>`
+      : vm.running
+        ? `<button class="button" data-action="stop-vm" data-vm-action data-state="stop" data-path="${esc(vm.config)}">Stop</button>`
+        : `<button class="button primary" data-action="start-vm" data-vm-action data-state="start" data-path="${esc(vm.config)}">Start</button>`;
+}
+
 async function refreshLiveState() {
   try {
     const data = await api("/api/vms");
@@ -577,23 +613,7 @@ async function refreshLiveState() {
     });
     const vm = activeVm();
     if (!vm || S.view !== "vm") return;
-    const status = document.querySelector("[data-vm-status]");
-    const label = vm.status || (vm.running ? "running" : "stopped");
-    const cls = statusClass(vm);
-    if (status && (status.dataset.label !== label || status.dataset.cls !== cls)) {
-      status.className = `status ${cls}`;
-      status.innerHTML = `<i></i>${esc(label)}`;
-      status.dataset.label = label;
-      status.dataset.cls = cls;
-    }
-    const action = document.querySelector(".vm-head .actions [data-vm-action]");
-    const stopping = vm.status === "stopping" || vm.status === "shutdown";
-    const state = stopping ? "stopping" : vm.running ? "stop" : "start";
-    if (action && action.dataset.state !== state) action.outerHTML = stopping
-      ? `<button class="button" data-vm-action data-state="stopping" disabled>Stopping...</button>`
-      : vm.running
-        ? `<button class="button" data-action="stop-vm" data-vm-action data-state="stop" data-path="${esc(vm.config)}">Stop</button>`
-        : `<button class="button primary" data-action="start-vm" data-vm-action data-state="start" data-path="${esc(vm.config)}">Start</button>`;
+    syncVmAction(vm.config);
   } catch (_) {}
 }
 
