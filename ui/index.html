@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>macos-vm</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="chrome" id="chrome">
+      <button class="icon-button" data-action="settings" aria-label="Settings" title="Settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10M8 5v4M16 15v4"/></svg>
+      </button>
+      <button class="icon-button" data-action="marketplace" aria-label="Marketplace" title="Marketplace">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><path d="M17 13.5v7M13.5 17h7"/></svg>
+      </button>
+      <div class="tabs" id="tabs" role="tablist" aria-label="Open VMs"></div>
+      <button class="add-tab" data-action="new-tab" aria-label="New tab" title="Open or install a VM">+</button>
+      <div class="chrome-space"></div>
+      <span class="engine" id="engine"></span>
+    </header>
+    <main class="card" id="view"></main>
+  </div>
+  <div id="modal"></div>
+  <div class="toasts" id="toasts"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

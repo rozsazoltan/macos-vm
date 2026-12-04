@@ -1,4 +1,8 @@
 .temp/
 .codegraph/
 target/
+/.tmp-vm
+/.planning/
+/settings.json
+/cache/
 
