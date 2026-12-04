@@ -16,7 +16,10 @@ const S = {
   modal: null,
   install: null,
   installPoll: null,
+  livePoll: null,
+  livePollBusy: false,
   outputs: {},
+  consoleFollow: {},
 };
 
 const esc = (value) =>
@@ -54,9 +57,9 @@ function activeVm() {
 
 function statusClass(vm) {
   if (!vm) return "stopped";
-  if (vm.running) return "running";
-  if (vm.status === "starting" || vm.status === "stopping") return "busy";
   if (vm.status === "failed") return "failed";
+  if (vm.status === "starting" || vm.status === "stopping") return "busy";
+  if (vm.running) return "running";
   return "stopped";
 }
 
@@ -114,9 +117,6 @@ function renderChrome() {
       </button>`;
     })
     .join("");
-  const engine = document.getElementById("engine");
-  const ready = Boolean(S.settings.runtime);
-  engine.innerHTML = `<i style="background:${ready ? "#83b68a" : "#777"}"></i>${ready ? "Runtime ready" : "Runtime not set"}`;
 }
 
 function renderView() {
@@ -135,11 +135,11 @@ function renderView() {
 function homeView() {
   const rows = S.vms
     .map(
-      (vm) => `<button class="landing-row" data-action="open-tab" data-path="${esc(vm.config)}" title="${esc(vm.directory)}">
-        <span class="badge small">${esc(initial(vm.name))}</span>
-        <span>${esc(vm.name)}</span>
-        <small>${vm.running ? "running" : "stopped"}</small>
-      </button>`,
+      (vm) => `<button class="landing-row" data-vm-config="${esc(vm.config)}" data-action="${vm.configured === false ? "register-vm" : "open-tab"}" data-path="${esc(vm.configured === false ? vm.directory : vm.config)}" title="${esc(vm.directory)}">
+         <span class="badge small">${esc(initial(vm.name))}</span>
+         <span>${esc(vm.name)}</span>
+         <small>${vm.configured === false ? "Needs setup" : vm.running ? "running" : "stopped"}</small>
+       </button>`,
     )
     .join("");
   return `<section class="empty-state">
@@ -188,7 +188,7 @@ function onboardingView() {
     <div class="empty-mark" aria-hidden="true">macos-vm</div>
     <span class="step">3 / 3</span>
     <h1>Point to the Weims runtime</h1>
-    <p>The runtime supplies QEMU, the graphics device and reims-util. The app uses it in place; nothing is copied into the VM folder.</p>
+      <p>The runtime supplies QEMU, the graphics device and reims-util. It is stored once at the VM root in <code>.runtime</code> and shared by VMs.</p>
     <div class="fields"><label class="field full">Runtime folder
       <input id="wizard-runtime" value="${esc(S.draftRuntime)}" spellcheck="false" placeholder="C:\\Users\\you\\AppData\\Local\\Weims\\Manager\\runtimes\\...">
     </label></div>
@@ -199,7 +199,8 @@ function onboardingView() {
 
 function vmView(vm) {
   const cls = statusClass(vm);
-  const status = vm.running ? "running" : vm.status || "stopped";
+  const status = vm.status || (vm.running ? "running" : "stopped");
+  const stopping = status === "stopping" || status === "shutdown";
   const test = output(vm.config, "test");
   const log = output(vm.config, "console");
   return `<div class="page">
@@ -210,8 +211,8 @@ function vmView(vm) {
         <div class="path" title="${esc(vm.directory)}">${esc(vm.directory)}</div>
       </div>
       <div class="actions">
-        <span class="status ${cls}"><i></i>${esc(status)}</span>
-        ${vm.running ? `<button class="button" data-action="stop-vm" data-path="${esc(vm.config)}">Stop</button>` : `<button class="button primary" data-action="start-vm" data-path="${esc(vm.config)}">Start</button>`}
+        <span class="status ${cls}" data-vm-status><i></i>${esc(status)}</span>
+        ${stopping ? `<button class="button" data-vm-action data-state="stopping" disabled>Stopping...</button>` : vm.running ? `<button class="button" data-action="stop-vm" data-vm-action data-state="stop" data-path="${esc(vm.config)}">Stop</button>` : `<button class="button primary" data-action="start-vm" data-vm-action data-state="start" data-path="${esc(vm.config)}">Start</button>`}
         <button class="button" data-action="vm-settings" data-path="${esc(vm.config)}">Settings</button>
       </div>
     </header>
@@ -238,8 +239,11 @@ function vmView(vm) {
         <pre class="output" id="test-output">${esc(test || "No run yet.")}</pre>
       </section>
       <section class="panel wide">
-        <div class="panel-head"><h2>Console</h2><button class="button small" data-action="refresh-log" data-path="${esc(vm.config)}">Refresh</button></div>
-        <pre class="output tall" id="console">${esc(log || "No log yet.")}</pre>
+        <div class="panel-head"><h2>Console</h2><div class="actions"><button class="button small" data-action="refresh-log" data-path="${esc(vm.config)}">Refresh</button></div></div>
+        <div class="console-wrap">
+          <pre class="output tall" id="console">${esc(log || "No log yet.")}</pre>
+          <button class="jump-latest" data-action="jump-latest" hidden>Jump to latest</button>
+        </div>
       </section>
     </div>
   </div>`;
@@ -354,12 +358,50 @@ function renderModal() {
   }
   if (S.modal.type === "chooser") {
     const rows = S.vms
-      .map((vm) => `<button class="landing-row" data-action="open-tab" data-path="${esc(vm.config)}"><span class="badge small">${esc(initial(vm.name))}</span><span>${esc(vm.name)}</span><small>${vm.running ? "running" : "stopped"}</small></button>`)
+       .map((vm) => `<button class="landing-row" data-vm-config="${esc(vm.config)}" data-action="${vm.configured === false ? "register-vm" : "open-tab"}" data-path="${esc(vm.configured === false ? vm.directory : vm.config)}"><span class="badge small">${esc(initial(vm.name))}</span><span>${esc(vm.name)}</span><small>${vm.configured === false ? "Set up" : vm.running ? "running" : "stopped"}</small></button>`)
       .join("");
     host.innerHTML = `<div class="backdrop" data-action="backdrop-close"><div class="dialog" role="dialog" aria-modal="true" aria-label="Open a VM">
       <div class="dialog-title"><div><span class="eyebrow">NEW TAB</span><h2>Open a VM</h2></div><button class="icon-button" data-action="close-modal" aria-label="Close">${icon.close}</button></div>
-      <div class="landing-list">${rows || '<div class="landing-empty">No VMs installed yet.</div>'}</div>
+      <div class="landing-list" id="chooser-vm-list">${rows || '<div class="landing-empty">No VMs installed yet.</div>'}</div>
       <div class="dialog-actions"><button class="button" data-action="open-market">Browse marketplace</button><button class="button" data-action="close-modal">Cancel</button></div>
+    </div></div>`;
+    return;
+  }
+  if (S.modal.type === "register") {
+    const vm = S.vms.find((item) => item.configured === false && item.directory === S.modal.directory);
+    if (!vm) { S.modal = null; host.innerHTML = ""; return; }
+    const fields = [
+      ["register-disk", "Disk image", "disk"], ["register-opencore", "OpenCore", "opencore"],
+      ["register-firmware-code", "Firmware code", "firmware_code"], ["register-firmware-vars", "Firmware vars", "firmware_vars"],
+      ["register-rom", "ROM", "rom"], ["register-recovery", "Recovery image", "recovery"],
+      ["register-qemu", "QEMU executable", "qemu"], ["register-bios", "BIOS", "bios"],
+      ["register-runtime-bin", "Runtime bin folder", "runtime_bin"], ["register-ssh-key", "SSH key", "ssh_key"],
+      ["register-ssh-user", "SSH user", "ssh_user"], ["register-mac", "MAC address", "mac"],
+      ["register-cpu", "CPU model", "cpu"], ["register-hostfwd", "Port forwards", "hostfwd"],
+    ].map(([id, label]) => {
+      const defaults = {
+        "register-ssh-user": "macos",
+        "register-qemu": S.settings.runtime ? `${S.settings.runtime}/qemu-system-x86_64.exe` : "",
+        "register-bios": S.settings.runtime ? `${S.settings.runtime}/pc-bios` : "",
+        "register-runtime-bin": S.settings.runtime || "",
+      };
+      return `<label class="field">${label}<input id="${id}" value="${esc(defaults[id] || "")}" spellcheck="false"></label>`;
+    }).join("");
+    host.innerHTML = `<div class="backdrop"><div class="dialog registration" role="dialog" aria-modal="true" aria-label="Register VM">
+      <div class="dialog-title"><div><span class="eyebrow">MANUAL SETUP</span><h2>Register ${esc(vm.name)}</h2><p class="muted">${esc(vm.directory)}</p></div><button class="icon-button" data-action="close-modal" aria-label="Close">${icon.close}</button></div>
+      <div class="fields">
+        <label class="field">VM name<input id="register-name" value="${esc(vm.name)}"></label>
+        <label class="field">vCPU<input id="register-cpus" type="number" value="8"></label>
+        <label class="field">Memory (MiB)<input id="register-memory" type="number" value="8192"></label>
+        <label class="field">Resolution<input id="register-resolution" value="1920x1080"></label>
+        <label class="field">SSH port<input id="register-ssh-port" type="number" value="2222"></label>
+        <label class="field">Guest shell<select id="register-shell"><option value="posix">posix</option><option value="cmd">cmd</option></select></label>
+        <label class="field">Audio<select id="register-audio"><option value="true">on</option><option value="false">off</option></select></label>${fields}
+        <label class="field">Recovery attached<select id="register-recovery-attached"><option value="false">no</option><option value="true">yes</option></select></label>
+        <label class="field">Borderless<select id="register-borderless"><option value="false">no</option><option value="true">yes</option></select></label>
+        <label class="field">Free pointer<select id="register-free-pointer"><option value="true">yes</option><option value="false">no</option></select></label>
+      </div>
+      <div class="dialog-actions"><button class="button" data-action="close-modal">Cancel</button><button class="button primary" data-action="submit-register">Register folder</button></div>
     </div></div>`;
     return;
   }
@@ -400,14 +442,16 @@ function read(name) {
   return node ? node.value.trim() : "";
 }
 
-async function openTab(path, start = true) {
+function openTab(path) {
   if (!vmFor(path)) return;
+  if (vmFor(path).configured === false) return;
   if (!S.tabs.includes(path)) S.tabs.push(path);
   S.active = path;
   S.view = "vm";
   S.modal = null;
+  S.consoleFollow[path] = true;
   render();
-  if (start && !vmFor(path).running) await startVm(path);
+  refreshLog(path, true);
 }
 
 async function startVm(path) {
@@ -421,8 +465,9 @@ async function startVm(path) {
 
 async function stopVm(path) {
   try {
-    await api("/api/stop", { config: path });
+    const result = await api("/api/stop", { config: path });
     await load();
+    if (result.message) toast(result.message);
   } catch (error) {
     toast(error.message, true);
   }
@@ -447,15 +492,109 @@ async function runTest(path) {
   if (again) again.textContent = output(path, "test");
 }
 
-async function refreshLog(path) {
+async function refreshLog(path, quiet = false) {
   try {
     const result = await api("/api/log", { config: path });
     output(path, "console", result.log || "No log yet.");
+    if (S.active !== path || S.view !== "vm") return;
     const node = document.getElementById("console");
-    if (node) node.textContent = output(path, "console");
+    if (!node) return;
+    const follow = S.consoleFollow[path] ?? true;
+    const previous = node.scrollTop;
+    node.textContent = output(path, "console");
+    S.consoleFollow[path] = follow;
+    node.scrollTop = follow ? node.scrollHeight : previous;
+    syncJumpButton(node);
   } catch (error) {
-    toast(error.message, true);
+    if (!quiet) toast(error.message, true);
   }
+}
+
+function consoleAtBottom(node) {
+  return node.scrollHeight - node.scrollTop - node.clientHeight < 28;
+}
+
+function syncJumpButton(node) {
+  const button = node.closest(".console-wrap")?.querySelector("[data-action='jump-latest']");
+  if (button) button.hidden = consoleAtBottom(node);
+}
+
+async function registerVm(directory) {
+  const value = (id) => document.getElementById(id)?.value.trim() || "";
+  const optionalPath = (id) => value(id) || null;
+  const profile = {
+    name: value("register-name"), cpus: Number(value("register-cpus")), memory_mib: Number(value("register-memory")),
+    resolution: value("register-resolution"), ssh_port: Number(value("register-ssh-port")),
+    guest_shell: value("register-shell"), audio: value("register-audio") === "true",
+    disk: value("register-disk"), opencore: value("register-opencore"), firmware_code: value("register-firmware-code"),
+    firmware_vars: value("register-firmware-vars"), rom: value("register-rom"), recovery: optionalPath("register-recovery"),
+    qemu: value("register-qemu"), bios: value("register-bios"), runtime_bin: value("register-runtime-bin"),
+    ssh_key: optionalPath("register-ssh-key"), ssh_user: value("register-ssh-user"), mac: value("register-mac"),
+    cpu: value("register-cpu"), hostfwd: value("register-hostfwd").split(",").map((item) => item.trim()).filter(Boolean),
+    recovery_attached: value("register-recovery-attached") === "true",
+    borderless: value("register-borderless") === "true", free_pointer: value("register-free-pointer") === "true",
+  };
+  if (!profile.cpu) delete profile.cpu;
+  const showError = (message) => {
+    let node = document.querySelector(".registration-error");
+    if (!node) {
+      node = document.createElement("div");
+      node.className = "notice warn registration-error";
+      document.querySelector(".dialog-actions")?.before(node);
+    }
+    if (node) node.textContent = message;
+  };
+  if (!profile.name || !profile.disk || !profile.opencore || !profile.firmware_code || !profile.firmware_vars || !profile.rom || !profile.qemu || !profile.bios || !profile.runtime_bin) {
+    showError("Name and all required disk, firmware, ROM, and runtime paths are required.");
+    return;
+  }
+  try {
+    await api("/api/register", { directory, profile });
+    S.modal = null;
+    await load();
+    toast("VM folder registered.");
+  } catch (error) {
+    showError(error.message);
+  }
+}
+
+async function refreshLiveState() {
+  try {
+    const data = await api("/api/vms");
+    const previous = S.vms.map((vm) => `${vm.config}\t${vm.configured}`).sort().join("\n");
+    S.vms = data.vms || S.vms;
+    const membershipChanged = previous !== S.vms.map((vm) => `${vm.config}\t${vm.configured}`).sort().join("\n");
+    renderChrome();
+    if (membershipChanged && S.view === "home") renderView();
+    if (membershipChanged && S.modal?.type === "chooser") {
+      const list = document.getElementById("chooser-vm-list");
+      if (list) list.innerHTML = S.vms.map((vm) => `<button class="landing-row" data-vm-config="${esc(vm.config)}" data-action="${vm.configured === false ? "register-vm" : "open-tab"}" data-path="${esc(vm.configured === false ? vm.directory : vm.config)}"><span class="badge small">${esc(initial(vm.name))}</span><span>${esc(vm.name)}</span><small>${vm.configured === false ? "Set up" : vm.running ? "running" : "stopped"}</small></button>`).join("") || '<div class="landing-empty">No VMs installed yet.</div>';
+    }
+    document.querySelectorAll(".landing-row[data-vm-config]").forEach((row) => {
+      const vm = vmFor(row.dataset.vmConfig);
+      const label = row.querySelector("small");
+      if (vm && label) label.textContent = vm.configured === false ? "Needs setup" : vm.running ? "running" : "stopped";
+    });
+    const vm = activeVm();
+    if (!vm || S.view !== "vm") return;
+    const status = document.querySelector("[data-vm-status]");
+    const label = vm.status || (vm.running ? "running" : "stopped");
+    const cls = statusClass(vm);
+    if (status && (status.dataset.label !== label || status.dataset.cls !== cls)) {
+      status.className = `status ${cls}`;
+      status.innerHTML = `<i></i>${esc(label)}`;
+      status.dataset.label = label;
+      status.dataset.cls = cls;
+    }
+    const action = document.querySelector(".vm-head .actions [data-vm-action]");
+    const stopping = vm.status === "stopping" || vm.status === "shutdown";
+    const state = stopping ? "stopping" : vm.running ? "stop" : "start";
+    if (action && action.dataset.state !== state) action.outerHTML = stopping
+      ? `<button class="button" data-vm-action data-state="stopping" disabled>Stopping...</button>`
+      : vm.running
+        ? `<button class="button" data-action="stop-vm" data-vm-action data-state="stop" data-path="${esc(vm.config)}">Stop</button>`
+        : `<button class="button primary" data-action="start-vm" data-vm-action data-state="start" data-path="${esc(vm.config)}">Start</button>`;
+  } catch (_) {}
 }
 
 async function saveGlobal() {
@@ -523,7 +662,7 @@ function pollInstall() {
         S.installPoll = null;
         if (job.error) toast(job.error, true);
         await load();
-        if (job.config) await openTab(job.config, true);
+        if (job.config) openTab(job.config);
         S.modal = null;
         renderModal();
       }
@@ -562,6 +701,7 @@ document.addEventListener("click", (event) => {
   if (!node) return;
   const action = node.dataset.action;
   const path = node.dataset.path;
+  if (node.classList.contains("backdrop") && event.target !== node) return;
   switch (action) {
     case "home":
       S.view = "home";
@@ -591,6 +731,10 @@ document.addEventListener("click", (event) => {
     case "open-tab":
       openTab(path);
       break;
+    case "register-vm":
+      S.modal = { type: "register", directory: path };
+      renderModal();
+      break;
     case "close-tab":
       S.tabs = S.tabs.filter((item) => item !== path);
       if (S.active === path) S.active = S.tabs[0] || null;
@@ -609,6 +753,15 @@ document.addEventListener("click", (event) => {
     case "refresh-log":
       refreshLog(path);
       break;
+    case "jump-latest": {
+      const consoleNode = document.getElementById("console");
+      if (consoleNode) {
+        S.consoleFollow[S.active] = true;
+        consoleNode.scrollTop = consoleNode.scrollHeight;
+        syncJumpButton(consoleNode);
+      }
+      break;
+    }
     case "vm-settings":
       S.settingsTab = "VM";
       S.view = "settings";
@@ -663,6 +816,9 @@ document.addEventListener("click", (event) => {
     case "start-install":
       startInstall(node.dataset.slug);
       break;
+    case "submit-register":
+      registerVm(S.modal?.directory);
+      break;
     case "close-modal":
       S.modal = null;
       renderModal();
@@ -676,6 +832,52 @@ document.addEventListener("click", (event) => {
   }
 });
 
+const resizeCursor = {
+  North: "ns-resize", South: "ns-resize", East: "ew-resize", West: "ew-resize",
+  NorthEast: "nesw-resize", SouthWest: "nesw-resize",
+  NorthWest: "nwse-resize", SouthEast: "nwse-resize",
+};
+
+function resizeEdge(event) {
+  const inset = 5;
+  const left = event.clientX < inset;
+  const right = event.clientX > window.innerWidth - inset;
+  const top = event.clientY < inset;
+  const bottom = event.clientY > window.innerHeight - inset;
+  if (top && left) return "NorthWest";
+  if (top && right) return "NorthEast";
+  if (bottom && left) return "SouthWest";
+  if (bottom && right) return "SouthEast";
+  if (top) return "North";
+  if (bottom) return "South";
+  if (left) return "West";
+  if (right) return "East";
+  return "";
+}
+
+document.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-window]");
+  if (button && window.ipc) window.ipc.postMessage(button.dataset.window);
+});
+
+document.addEventListener("mousedown", (event) => {
+  if (event.button !== 0 || !window.ipc) return;
+  const edge = resizeEdge(event);
+  if (edge) return window.ipc.postMessage(`resize:${edge}`);
+  if (document.getElementById("chrome")?.contains(event.target) && !event.target.closest("button, input, a")) {
+    window.ipc.postMessage("drag");
+  }
+});
+
+document.addEventListener("mousemove", (event) => {
+  if (!window.ipc) return;
+  document.body.style.cursor = resizeCursor[resizeEdge(event)] || "";
+});
+
+document.addEventListener("mouseleave", () => {
+  document.body.style.cursor = "";
+});
+
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && S.modal) {
     S.modal = null;
@@ -684,3 +886,17 @@ document.addEventListener("keydown", (event) => {
 });
 
 load().catch((error) => toast(error.message, true));
+S.livePoll = setInterval(() => {
+  if (S.livePollBusy) return;
+  S.livePollBusy = true;
+  Promise.resolve()
+    .then(() => refreshLiveState())
+    .then(() => S.view === "vm" && S.active ? refreshLog(S.active, true) : null)
+    .finally(() => { S.livePollBusy = false; });
+}, 1800);
+document.addEventListener("scroll", (event) => {
+  if (event.target.id !== "console" || !S.active) return;
+  const node = event.target;
+  S.consoleFollow[S.active] = consoleAtBottom(node);
+  syncJumpButton(node);
+}, true);

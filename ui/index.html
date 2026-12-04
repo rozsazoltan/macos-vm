@@ -18,7 +18,17 @@
       <div class="tabs" id="tabs" role="tablist" aria-label="Open VMs"></div>
       <button class="add-tab" data-action="new-tab" aria-label="New tab" title="Open or install a VM">+</button>
       <div class="chrome-space"></div>
-      <span class="engine" id="engine"></span>
+      <div class="window-controls">
+        <button class="window-button" data-window="minimize" aria-label="Minimize" title="Minimize">
+          <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 6h6"/></svg>
+        </button>
+        <button class="window-button" data-window="maximize" aria-label="Maximize" title="Maximize">
+          <svg viewBox="0 0 12 12" aria-hidden="true"><rect x="3" y="3" width="6" height="6" rx=".5"/></svg>
+        </button>
+        <button class="window-button close" data-window="close" aria-label="Close" title="Close">
+          <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 3l6 6M9 3L3 9"/></svg>
+        </button>
+      </div>
     </header>
     <main class="card" id="view"></main>
   </div>

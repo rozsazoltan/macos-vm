@@ -326,9 +326,14 @@ fn install(
         cfg.ssh_port = free_port();
         cfg.mac = config::generate_mac();
         cfg.validate(false)?;
-        cfg.save(&staging.join("vm.json"))?;
+        cfg.save_new(&staging.join("state").join("config.json"))?;
         fs::rename(&staging, &destination)?;
-        Ok(destination.join("vm.json").display().to_string())
+        settings::save_engine(root, &runtime.qemu, &runtime.folder, &runtime.bios)?;
+        Ok(destination
+            .join("state")
+            .join("config.json")
+            .display()
+            .to_string())
     })();
 
     if result.is_err() {

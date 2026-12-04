@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_CPU: &str = "Skylake-Client-noTSX-IBRS,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check";
+const EARLIER_CPU: &str = "Haswell-noTSX,stepping=3,vendor=GenuineIntel,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+xsave,+xsaveopt,-arat,enforce";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
@@ -57,7 +59,6 @@ pub struct Config {
     #[serde(default)]
     pub hostfwd: Vec<String>,
 }
-
 fn default_cpus() -> u32 {
     8
 }
@@ -85,28 +86,162 @@ fn default_true() -> bool {
 
 impl Config {
     pub fn load(path: &Path) -> Result<(Self, PathBuf)> {
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("cannot read config {}", path.display()))?;
-        let cfg: Config = serde_json::from_str(&text)
-            .with_context(|| format!("invalid config {}", path.display()))?;
-        Ok((cfg, path.to_path_buf()))
+        Self::load_preserving(path).map(|(cfg, path, _)| (cfg, path))
     }
-
-    pub fn save(&self, path: &Path) -> Result<()> {
+    pub fn load_preserving(path: &Path) -> Result<(Self, PathBuf, Map<String, Value>)> {
+        let selected = if path.is_dir() {
+            profile_path(path)
+        } else {
+            path.to_path_buf()
+        };
+        let is_original = is_original_path(&selected);
+        if is_original {
+            let state = selected.parent().context("missing VM state directory")?;
+            let vm = state.parent().context("missing VM directory")?;
+            let state_meta = fs::symlink_metadata(state)?;
+            let file_meta = fs::symlink_metadata(&selected)?;
+            if state_meta.file_type().is_symlink()
+                || file_meta.file_type().is_symlink()
+                || state.canonicalize()?.parent() != Some(vm.canonicalize()?.as_path())
+                || selected.canonicalize()?.parent() != Some(state.canonicalize()?.as_path())
+            {
+                bail!("VM config or state directory must not redirect outside its profile");
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if state_meta.file_attributes() & 0x400 != 0
+                    || file_meta.file_attributes() & 0x400 != 0
+                {
+                    bail!("VM config or state directory must not be a reparse point");
+                }
+            }
+        }
+        let text = fs::read_to_string(&selected)
+            .with_context(|| format!("cannot read config {}", selected.display()))?;
+        let mut value: Value = serde_json::from_str(&text)
+            .with_context(|| format!("invalid config {}", selected.display()))?;
+        let raw_original = value.as_object().cloned().unwrap_or_default();
+        let object = value.as_object_mut().context("config must be an object")?;
+        let is_original = selected
+            .file_name()
+            .is_some_and(|name| name == "config.json")
+            && selected
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == "state");
+        if is_original {
+            let disk = object.remove("active_disk").unwrap_or(Value::Null);
+            let name = object.remove("display_name").unwrap_or(Value::Null);
+            let recovery = object.remove("recovery_image").unwrap_or(Value::Null);
+            object.insert("disk".into(), disk);
+            let missing_name = name.as_str().is_none_or(str::is_empty);
+            object.insert("name".into(), name);
+            object.insert("recovery".into(), recovery);
+            if missing_name {
+                let fallback = selected
+                    .parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::file_name)
+                    .map(|value| value.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                object.insert("name".into(), Value::String(fallback));
+            }
+            object.entry("free_pointer").or_insert(Value::Bool(false));
+            if object
+                .get("cpu")
+                .and_then(Value::as_str)
+                .is_some_and(|cpu| cpu == EARLIER_CPU)
+            {
+                object.insert("cpu".into(), Value::String(DEFAULT_CPU.into()));
+            }
+        }
+        let original = raw_original;
+        let cfg: Config = serde_json::from_value(value)
+            .with_context(|| format!("invalid config {}", selected.display()))?;
+        if original
+            .get("lane")
+            .and_then(Value::as_str)
+            .is_some_and(|lane| lane != "reims-graphics-pci")
+        {
+            bail!("unsupported VM lane");
+        }
+        Ok((cfg, selected, original))
+    }
+    pub fn save_new(&self, path: &Path) -> Result<()> {
+        let value = self.serialized(path, &Map::new())?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+            if parent.file_name().is_some_and(|name| name == "state") {
+                let expected = parent
+                    .parent()
+                    .context("missing VM directory")?
+                    .canonicalize()?;
+                let metadata = fs::symlink_metadata(parent)?;
+                if metadata.file_type().is_symlink()
+                    || parent.canonicalize()?.parent() != Some(expected.as_path())
+                {
+                    bail!("VM state directory must not redirect outside the VM folder");
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if metadata.file_attributes() & 0x400 != 0 {
+                        bail!("VM state directory must not be a reparse point");
+                    }
+                }
+            }
+        }
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .with_context(|| {
+                format!(
+                    "configuration already exists or cannot be created: {}",
+                    path.display()
+                )
+            })?
+            .write_all(&serde_json::to_vec_pretty(&value)?)?;
+        Ok(())
+    }
+    pub fn save_preserving(&self, path: &Path, original: &Map<String, Value>) -> Result<()> {
+        let value = self.serialized(path, original)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, serde_json::to_string_pretty(self)?)?;
+        fs::write(path, serde_json::to_string_pretty(&value)?)?;
         Ok(())
     }
-
-    pub fn directory(&self, config_path: &Path) -> PathBuf {
-        config_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
+    fn serialized(&self, path: &Path, original: &Map<String, Value>) -> Result<Value> {
+        let mut value = serde_json::to_value(self)?;
+        let object = value.as_object_mut().context("config must be an object")?;
+        for (key, value) in original {
+            object.entry(key.clone()).or_insert(value.clone());
+        }
+        if is_original_path(path) {
+            let name = object.remove("name").unwrap_or(Value::Null);
+            let disk = object.remove("disk").unwrap_or(Value::Null);
+            let recovery = object.remove("recovery").unwrap_or(Value::Null);
+            for key in ["qemu", "bios", "runtime_bin"] {
+                object.remove(key);
+            }
+            object.entry("schema").or_insert(1.into());
+            object.entry("lane").or_insert("reims-graphics-pci".into());
+            object.entry("display_mode").or_insert("auto".into());
+            object.entry("qmp_port").or_insert(4444.into());
+            object.insert("display_name".into(), name);
+            object.insert("active_disk".into(), disk);
+            object.insert("recovery_image".into(), recovery);
+            object.remove("name");
+            object.remove("recovery");
+        }
+        Ok(value)
     }
-
+    pub fn directory(&self, config_path: &Path) -> PathBuf {
+        directory_for_path(config_path)
+    }
     pub fn validate(&self, files: bool) -> Result<()> {
         if self.name.trim().is_empty() {
             bail!("name must not be empty");
@@ -189,6 +324,32 @@ impl Config {
     }
 }
 
+pub fn is_original_path(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "config.json")
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "state")
+}
+pub fn directory_for_path(config_path: &Path) -> PathBuf {
+    if is_original_path(config_path) {
+        config_path
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(Path::new("."))
+            .to_path_buf()
+    } else {
+        config_path.parent().unwrap_or(Path::new(".")).to_path_buf()
+    }
+}
+pub fn profile_path(directory: &Path) -> PathBuf {
+    let original = directory.join("state").join("config.json");
+    if original.exists() {
+        original
+    } else {
+        directory.join("vm.json")
+    }
+}
 pub fn valid_resolution(value: &str) -> bool {
     let Some((w, h)) = value.split_once('x') else {
         return false;
@@ -254,11 +415,11 @@ pub fn template(dir: &Path, name: &str) -> Config {
         qemu: dir.join("runtime/qemu/qemu-system-x86_64.exe"),
         bios: dir.join("runtime/qemu/bios"),
         runtime_bin: dir.join("runtime/bin"),
-        disk: dir.join("disk.qcow2"),
-        opencore: dir.join("OpenCore.img"),
-        firmware_code: dir.join("OVMF_CODE.fd"),
-        firmware_vars: dir.join("OVMF_VARS.fd"),
-        rom: dir.join("reims.rom"),
+        disk: dir.join("disks/current.qcow2"),
+        opencore: dir.join("firmware/OpenCore.img"),
+        firmware_code: dir.join("firmware/OVMF_CODE.fd"),
+        firmware_vars: dir.join("firmware/OVMF_VARS.fd"),
+        rom: dir.join("firmware/ReimsGraphics.rom"),
         recovery: None,
         recovery_attached: false,
         borderless: false,
@@ -277,21 +438,6 @@ pub fn clean_path(path: PathBuf) -> PathBuf {
     } else {
         path
     }
-}
-
-pub fn list_profiles(root: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let Ok(entries) = fs::read_dir(root) else {
-        return found;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path().join("vm.json");
-        if path.is_file() {
-            found.push(path);
-        }
-    }
-    found.sort();
-    found
 }
 
 #[cfg(test)]
